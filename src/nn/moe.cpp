@@ -1,16 +1,134 @@
 #include "nn/moe.h"
 
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "kernels/dense/dense.h"
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 
 namespace seppia::nn {
 namespace {
 
 constexpr int k_prefill_stage_slots = 32;
+
+// --- phase timing (opt-in: SEPPIA_PHASE_TIMING=1) ---------------------------
+// Splits one MoE stage into "expert transfer" (cache::stage_batch, which pulls
+// expert weights from pinned host RAM over PCIe) and "compute" (the wgemm that
+// consumes them). One line per (layer, up/down). Events are read back with a
+// synchronising event query, which costs ~10 us per sync; with ~800 stages per
+// 128K prefill that is ~8 ms against a ~50 s total, i.e. under 0.02%.
+struct PhaseTimer {
+    bool on = false;
+    cudaEvent_t e0 = nullptr;
+    cudaEvent_t e1 = nullptr;
+    cudaEvent_t e2 = nullptr;
+    int seq = 0;
+    double c_first = 0.0;
+    double c_fill = 0.0;   // main-stream wait for the copy
+    double c_copy = 0.0;   // the copy's own duration, measured on the copy stream
+    double c_comp = 0.0;
+    int c_batches = 0;
+    double t_first = 0.0;
+    double t_fill = 0.0;
+    double t_copy = 0.0;
+    double t_comp = 0.0;
+
+    PhaseTimer() {
+        on = env::integer_or("SEPPIA_PHASE_TIMING", 0) != 0;
+        if (!on) return;
+        if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess ||
+            cudaEventCreate(&e2) != cudaSuccess) {
+            on = false;
+        }
+    }
+
+    void reset_call() noexcept {
+        c_first = 0.0;
+        c_fill = 0.0;
+        c_copy = 0.0;
+        c_comp = 0.0;
+        c_batches = 0;
+    }
+
+    static double elapsed(cudaEvent_t a, cudaEvent_t b, Stream s) {
+        if (cudaEventRecord(b, s) != cudaSuccess) return 0.0;
+        if (cudaEventSynchronize(b) != cudaSuccess) return 0.0;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) return 0.0;
+        return static_cast<double>(ms);
+    }
+
+    void report(bool is_up, int tokens, int slots) noexcept {
+        t_first += c_first;
+        t_fill += c_fill;
+        t_copy += c_copy;
+        t_comp += c_comp;
+        std::fprintf(stderr,
+                     "[phase] L%02d %s tok=%d slots=%d batches=%d "
+                     "first=%.3fs fillwait=%.3fs copy=%.3fs comp=%.3fs | "
+                     "cum first=%.2fs fillwait=%.2fs copy=%.2fs comp=%.2fs\n",
+                     seq / 2, is_up ? "up  " : "down", tokens, slots, c_batches,
+                     c_first / 1000.0, c_fill / 1000.0, c_copy / 1000.0, c_comp / 1000.0,
+                     t_first / 1000.0, t_fill / 1000.0, t_copy / 1000.0, t_comp / 1000.0);
+        ++seq;
+        reset_call();
+    }
+};
+
+PhaseTimer& phase_timer() noexcept {
+    static PhaseTimer t;
+    return t;
+}
+
+// --- double buffering of the expert staging (opt-in: SEPPIA_MOE_DBLBUF=1) ----
+// Without it a stage is strictly serial: stage_batch(b) copies batch b's experts
+// from pinned host RAM into scratch, then launch_fn runs the GEMM on them, then
+// the next batch repeats. With it, the copy of batch b+1 runs on a second stream
+// while the GEMM of batch b runs on the main stream, so the two overlap.
+//
+// The buffers must be doubled, not just the streams: batch b and b+1 write
+// different scratch (stage planes) and different tile lists (batch_work), and
+// the GEMM of b is still reading them while b+1 is being filled.
+//
+// Honest caveat, measured before writing this: stage_fill_kernel does the copy
+// with SM threads reading pinned host memory, and wgemm is also SM work, so the
+// two compete for the same SMs. The ceiling on the win is therefore min(fill,
+// comp) per batch, not fill + comp.
+struct DblBufState {
+    cudaStream_t s2 = nullptr;
+    cudaEvent_t fill_done[2] = {nullptr, nullptr};
+    cudaEvent_t comp_done[2] = {nullptr, nullptr};
+    cudaEvent_t copy_start[2] = {nullptr, nullptr};   // timing enabled
+    cudaEvent_t copy_end[2] = {nullptr, nullptr};     // timing enabled
+    cudaEvent_t work_ready = nullptr;   // main stream has published the tile lists
+    bool ok = false;
+
+    DblBufState() {
+        if (cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking) != cudaSuccess) return;
+        if (cudaEventCreateWithFlags(&work_ready, cudaEventDisableTiming) != cudaSuccess) return;
+        for (int i = 0; i < 2; ++i) {
+            if (cudaEventCreateWithFlags(&fill_done[i], cudaEventDisableTiming) != cudaSuccess) return;
+            if (cudaEventCreateWithFlags(&comp_done[i], cudaEventDisableTiming) != cudaSuccess) return;
+            // copy_* must report elapsed time, so no DisableTiming on these.
+            if (cudaEventCreate(&copy_start[i]) != cudaSuccess) return;
+            if (cudaEventCreate(&copy_end[i]) != cudaSuccess) return;
+        }
+        ok = true;
+    }
+};
+
+DblBufState& dbl_state() noexcept {
+    static DblBufState s;
+    return s;
+}
+
+bool dbl_enabled() noexcept {
+    static const bool on = env::integer_or("SEPPIA_MOE_DBLBUF", 0) != 0;
+    return on;
+}
 
 struct StageBinding {
     weights::Expert experts{};
@@ -88,6 +206,11 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
     StageBinding stage{};
     kernels::moe::RouteWork batch_work = work;
     std::int32_t* batch_count = nullptr;
+    // second buffer set, only allocated when double buffering is on
+    StageBinding stage_b{};
+    kernels::moe::RouteWork batch_work_b = work;
+    std::int32_t* batch_count_b = nullptr;
+    const bool dbl = dbl_enabled() && reserve_stage && !c.is_measuring();
     if (reserve_stage) {
         stage = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots);
         const std::size_t tile_ws_bytes =
@@ -99,18 +222,110 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
             batch_work.tiles_n = reinterpret_cast<std::int32_t*>(batch_work.tiles + miss->max_tiles);
             batch_count = batch_work.tiles_n + 1;
         }
+        if (dbl) {
+            // A second stage costs another stage_slots * stride per plane; the
+            // bump allocator throws if it does not fit, which is a clean failure
+            // rather than silent corruption.
+            stage_b = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots);
+            auto bws_b = c.alloc_ws(tile_ws_bytes);
+            batch_work_b.tiles = static_cast<kernels::moe::TileDesc*>(bws_b.data);
+            batch_work_b.tiles_n =
+                reinterpret_cast<std::int32_t*>(batch_work_b.tiles + miss->max_tiles);
+            batch_count_b = batch_work_b.tiles_n + 1;
+        }
     }
 
     auto dispatch = [&](auto&& launch_fn) {
+        PhaseTimer& pt = phase_timer();
+        if (pt.on) cudaEventRecord(pt.e0, c.stream);
         launch_fn(experts, work);
+        if (pt.on) pt.c_first += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
         if (miss == nullptr || !miss->active || miss->max_misses <= 0) return;
         const int batches = math::ceil_div(miss->max_misses, stage_slots);
+
+        DblBufState& db = dbl_state();
+        if (dbl && db.ok && batches > 1) {
+            StageBinding* sbuf[2] = {&stage, &stage_b};
+            kernels::moe::RouteWork* wbuf[2] = {&batch_work, &batch_work_b};
+            std::int32_t* cbuf[2] = {batch_count, batch_count_b};
+
+            auto fill = [&](int b) {
+                const int k = b & 1;
+                // The tile list and the miss index array are produced on the main
+                // stream (route + first pass). The copy stream must not read them
+                // before they are published, otherwise stage_select_kernel walks a
+                // half-written list and the fill reads a garbage source address.
+                cudaStreamWaitEvent(db.s2, db.work_ready, 0);
+                cudaStreamWaitEvent(db.s2, db.comp_done[k], 0);
+                if (pt.on) cudaEventRecord(db.copy_start[k], db.s2);
+                kernels::moe::cache::stage_batch(
+                    shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n,
+                    miss->miss_experts, miss->miss_exp_n, b * stage_slots, stage_slots,
+                    wbuf[k]->tiles, wbuf[k]->tiles_n, cbuf[k], sbuf[k]->planes, facts.sms, db.s2);
+                if (pt.on) cudaEventRecord(db.copy_end[k], db.s2);
+                cudaEventRecord(db.fill_done[k], db.s2);
+            };
+
+            // Publish the tile lists produced above on the main stream.
+            cudaEventRecord(db.work_ready, c.stream);
+
+            // Prologue: start batch 0 on the copy stream. comp_done is empty for
+            // the first two batches, and waiting on a never-recorded event is a
+            // no-op in CUDA, so no special case is needed for b < 2.
+            fill(0);
+
+            for (int b = 0; b < batches; ++b) {
+                const int k = b & 1;
+                if (b + 1 < batches) fill(b + 1);
+                // Timing note: with overlap the copy stream is already running, so
+                // "fill" here is the time the main stream waits for that copy, not
+                // the copy's own duration. That is the number that matters for
+                // TTFT, but it is not comparable with the serial path's fill.
+                if (pt.on) cudaEventRecord(pt.e0, c.stream);
+                cudaStreamWaitEvent(c.stream, db.fill_done[k], 0);
+                if (pt.on) {
+                    pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+                    // copy_end[k] is complete here (we just waited on an event
+                    // recorded after it on the same stream), so reading the copy's
+                    // own duration costs nothing and does not add a sync.
+                    float copy_ms = 0.0f;
+                    if (cudaEventElapsedTime(&copy_ms, db.copy_start[k], db.copy_end[k]) ==
+                        cudaSuccess) {
+                        pt.c_copy += static_cast<double>(copy_ms);
+                    }
+                }
+                if (pt.on) cudaEventRecord(pt.e1, c.stream);
+                launch_fn(sbuf[k]->experts, *wbuf[k]);
+                cudaEventRecord(db.comp_done[k], c.stream);
+                if (pt.on) {
+                    pt.c_comp += PhaseTimer::elapsed(pt.e1, pt.e2, c.stream);
+                    ++pt.c_batches;
+                }
+            }
+            // Drain: the caller rewinds the bump allocator when this stage ends,
+            // so the copy stream must have finished before the scratch is reused.
+            cudaStreamWaitEvent(c.stream, db.fill_done[(batches - 1) & 1], 0);
+            return;
+        }
+
         for (int b = 0; b < batches; ++b) {
+            if (pt.on) cudaEventRecord(pt.e0, c.stream);
             kernels::moe::cache::stage_batch(
                 shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
                 miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
                 batch_work.tiles_n, batch_count, stage.planes, facts.sms, c.stream);
+            if (pt.on) {
+                // c_fill is cumulative, so add the delta, not the running total.
+                const double dt = PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+                pt.c_fill += dt;
+                pt.c_copy += dt;   // serial: the wait is the copy
+            }
+            if (pt.on) cudaEventRecord(pt.e1, c.stream);
             launch_fn(stage.experts, batch_work);
+            if (pt.on) {
+                pt.c_comp += PhaseTimer::elapsed(pt.e1, pt.e2, c.stream);
+                ++pt.c_batches;
+            }
         }
     };
 
@@ -144,6 +359,9 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
             bf16_fn(ex, in_bf16, tokens, rw, out_bf16, facts, c.stream);
         });
     }
+
+    PhaseTimer& pt = phase_timer();
+    if (pt.on && !c.is_measuring()) pt.report(is_gate_up, tokens, stage_slots);
 }
 
 }  // namespace
